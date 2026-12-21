@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang='zh-CN'>
+
+<head>
+  <meta name="generator" content="Hexo 7.0.0">
+  <meta name="hexo-theme" content="https://github.com/xaoxuu/hexo-theme-stellar/tree/1.21.0">
+  <meta charset="utf-8">
+  
+
+  <meta http-equiv='x-dns-prefetch-control' content='on' />
+  <link rel='dns-prefetch' href='https://gcore.jsdelivr.net'>
+  <link rel="preconnect" href="https://gcore.jsdelivr.net" crossorigin>
+  <link rel='dns-prefetch' href='//unpkg.com'>
+
+  <meta name="renderer" content="webkit">
+  <meta name="force-rendering" content="webkit">
+  <meta http-equiv="X-UA-Compatible" content="IE=Edge,chrome=1">
+  <meta name="HandheldFriendly" content="True" >
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <meta name="theme-color" content="#f8f8f8">
+  
+  <title>为什么 INSERT IGNORE 也会死锁？一次重复消息并发的复盘 - Ray's Lab</title>
+
+  
+    <meta name="description" content="在处理幂等写入时，INSERT IGNORE 很容易给人一种安全感：唯一约束负责兜底，重复记录触发冲突时直接忽略，看起来既简单又安全。 但一次真实的线上问题提醒我们：“忽略重复”不等于“忽略锁”。 当重复消息、多个消费实例和批量写入同时出现时，即使所有冲突最终都只是被忽略，数据库仍可能因为锁的获取顺序而回滚事务。 现场：没有更新，也没有删除，为什么还是会死锁？这次问题的触发条件并不复杂：  上游出">
+<meta property="og:type" content="article">
+<meta property="og:title" content="为什么 INSERT IGNORE 也会死锁？一次重复消息并发的复盘">
+<meta property="og:url" content="https://raylabdev.github.io/2026/12/21/%E4%B8%BA%E4%BB%80%E4%B9%88INSERT-IGNORE%E4%B9%9F%E4%BC%9A%E6%AD%BB%E9%94%81/index.html">
+<meta property="og:site_name" content="Ray&#39;s Lab">
+<meta property="og:description" content="在处理幂等写入时，INSERT IGNORE 很容易给人一种安全感：唯一约束负责兜底，重复记录触发冲突时直接忽略，看起来既简单又安全。 但一次真实的线上问题提醒我们：“忽略重复”不等于“忽略锁”。 当重复消息、多个消费实例和批量写入同时出现时，即使所有冲突最终都只是被忽略，数据库仍可能因为锁的获取顺序而回滚事务。 现场：没有更新，也没有删除，为什么还是会死锁？这次问题的触发条件并不复杂：  上游出">
+<meta property="og:locale" content="zh_CN">
+<meta property="article:published_time" content="2026-12-21T00:05:35.957Z">
+<meta property="article:modified_time" content="2026-12-21T00:10:14.198Z">
+<meta property="article:author" content="ssh">
+<meta property="article:tag" content="MySQL">
+<meta property="article:tag" content="InnoDB">
+<meta property="article:tag" content="死锁">
+<meta property="article:tag" content="幂等">
+<meta name="twitter:card" content="summary">
+  
+  
+  
+  <meta name="keywords" content="MySQL,InnoDB,死锁,幂等">
+
+  <!-- feed -->
+  
+
+  
+    
+<link rel="stylesheet" href="/css/main.css">
+
+  
+
+  
+
+  
+
+  
+
+
+  
+</head>
+
+<body>
+  
+
+
+
+
+  <div class='l_body' id='start'>
+    <aside class='l_left' layout='post'>
+    
+
+  
+
+<header class="header"><div class="logo-wrap"><a class="title" href="/"><div class="main" ff="title">Ray's Lab</div><div class="sub cap">学无止境,行以致远</div></a></div>
+
+<nav class="menu dis-select"></nav>
+</header>
+
+
+<div class="widgets">
+<widget class="widget-wrapper search"><div class="widget-body"><div class="search-wrapper" id="search"><form class="search-form"><input type="text" class="search-input" id="search-input" data-filter="/blog/" placeholder="文章搜索"><svg t="1670596976048" class="icon search-icon" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="2676" width="200" height="200"><path d="M938.2 832.6L723.8 618.1c-2.5-2.5-5.3-4.4-7.9-6.4 36.2-55.6 57.3-121.8 57.3-193.1C773.3 222.8 614.6 64 418.7 64S64 222.8 64 418.6c0 195.9 158.8 354.6 354.6 354.6 71.3 0 137.5-21.2 193.2-57.4 2 2.7 3.9 5.4 6.3 7.8L832.5 938c14.6 14.6 33.7 21.9 52.8 21.9 19.1 0 38.2-7.3 52.8-21.8 29.2-29.1 29.2-76.4 0.1-105.5M418.7 661.3C284.9 661.3 176 552.4 176 418.6 176 284.9 284.9 176 418.7 176c133.8 0 242.6 108.9 242.6 242.7 0 133.7-108.9 242.6-242.6 242.6" p-id="2677"></path></svg></form><div id="search-result"></div><div class="search-no-result">没有找到内容！</div></div></div></widget>
+
+
+<widget class="widget-wrapper toc single" id="data-toc"><div class="widget-header cap dis-select"><span class="name">为什么 INSERT IGNORE 也会死锁？一次重复消息并发的复盘</span></div><div class="widget-body fs14"><div class="doc-tree active"><ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%8E%B0%E5%9C%BA%EF%BC%9A%E6%B2%A1%E6%9C%89%E6%9B%B4%E6%96%B0%EF%BC%8C%E4%B9%9F%E6%B2%A1%E6%9C%89%E5%88%A0%E9%99%A4%EF%BC%8C%E4%B8%BA%E4%BB%80%E4%B9%88%E8%BF%98%E6%98%AF%E4%BC%9A%E6%AD%BB%E9%94%81%EF%BC%9F"><span class="toc-text">现场：没有更新，也没有删除，为什么还是会死锁？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#INSERT-IGNORE-%E5%88%B0%E5%BA%95%E5%BF%BD%E7%95%A5%E4%BA%86%E4%BB%80%E4%B9%88%EF%BC%9F"><span class="toc-text">INSERT IGNORE 到底忽略了什么？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%BA%E4%BB%80%E4%B9%88%E9%97%AE%E9%A2%98%E4%BC%9A%E5%9C%A8%E6%89%B9%E9%87%8F%E5%86%99%E5%85%A5%E4%B8%AD%E6%9A%B4%E9%9C%B2%EF%BC%9F"><span class="toc-text">为什么问题会在批量写入中暴露？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8F%AF%E4%BB%A5%E6%80%8E%E6%A0%B7%E6%94%B9%E8%BF%9B%EF%BC%9F"><span class="toc-text">可以怎样改进？</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-%E6%8A%8A%E5%B9%82%E7%AD%89%E6%8E%A7%E5%88%B6%E5%89%8D%E7%A7%BB"><span class="toc-text">1. 把幂等控制前移</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-%E7%BC%A9%E5%B0%8F%E5%86%99%E5%85%A5%E4%BA%8B%E5%8A%A1%E5%92%8C%E9%94%81%E7%9A%84%E4%BD%9C%E7%94%A8%E8%8C%83%E5%9B%B4"><span class="toc-text">2. 缩小写入事务和锁的作用范围</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-%E8%AE%A9%E4%B8%B2%E8%A1%8C%E5%8C%96%E5%8F%91%E7%94%9F%E5%9C%A8%E6%AD%A3%E7%A1%AE%E7%9A%84%E7%B2%92%E5%BA%A6"><span class="toc-text">3. 让串行化发生在正确的粒度</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-%E6%8A%8A%E6%AD%BB%E9%94%81%E5%BD%93%E4%BD%9C%E5%8F%AF%E6%81%A2%E5%A4%8D%E7%9A%84%E5%B9%B6%E5%8F%91%E5%BC%82%E5%B8%B8"><span class="toc-text">4. 把死锁当作可恢复的并发异常</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-%E7%94%A8%E5%B9%B6%E5%8F%91%E9%87%8D%E5%A4%8D%E6%8A%95%E9%80%92%E5%81%9A%E9%AA%8C%E8%AF%81"><span class="toc-text">5. 用并发重复投递做验证</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%86%99%E5%9C%A8%E6%9C%80%E5%90%8E"><span class="toc-text">写在最后</span></a></li></ol></div></div></widget>
+
+
+
+
+</div>
+
+
+    </aside>
+    <div class='l_main'>
+      
+
+      
+
+
+
+<div class="bread-nav fs12"><div class="left"><div id="breadcrumb"><a class="cap breadcrumb" href="/">主页</a><span class="sep"></span><a class="cap breadcrumb" href="/">文章</a><span class="sep"></span><a class="cap breadcrumb-link" href="/categories/%E6%95%B0%E6%8D%AE%E5%BA%93/">数据库</a></div><div id="post-meta">
+    <span>发布于&nbsp;<time datetime="2026-12-21T00:05:35.957Z">2026-12-21</time></span>
+    
+    <span>更新于&nbsp;<time datetime="2026-12-21T00:10:14.198Z">2026-12-21</time></span>
+    </div></div></div>
+
+<article class='md-text content post'>
+<h1 class="article-title"><span>为什么 INSERT IGNORE 也会死锁？一次重复消息并发的复盘</span></h1>
+<p>在处理幂等写入时，<code>INSERT IGNORE</code> 很容易给人一种安全感：唯一约束负责兜底，重复记录触发冲突时直接忽略，看起来既简单又安全。</p>
+<p>但一次真实的线上问题提醒我们：<strong>“忽略重复”不等于“忽略锁”。</strong> 当重复消息、多个消费实例和批量写入同时出现时，即使所有冲突最终都只是被忽略，数据库仍可能因为锁的获取顺序而回滚事务。</p>
+<h2 id="现场：没有更新，也没有删除，为什么还是会死锁？"><a href="#现场：没有更新，也没有删除，为什么还是会死锁？" class="headerlink" title="现场：没有更新，也没有删除，为什么还是会死锁？"></a>现场：没有更新，也没有删除，为什么还是会死锁？</h2><p>这次问题的触发条件并不复杂：</p>
+<ul>
+<li>上游出现了消息重复投递；</li>
+<li>多个消费实例并发处理重复投递，并分别批量写入新的计划记录；</li>
+<li>写入使用批量 <code>INSERT IGNORE</code>，并依赖唯一约束完成幂等。</li>
+</ul>
+<p>在部分数据已经存在的情况下，重复消息到达后，多个实例再次尝试插入。值得注意的是，发生冲突的事务未必在写同一个业务对象：只要它们的批量写入都要经过同一段索引，就可能在这里相遇。</p>
+<p>死锁信息里有两个关键现象：</p>
+<ol>
+<li>参与的双方都在执行插入，没有更新、删除或清理任务；</li>
+<li>两个事务都持有某条主键索引末端的间隙锁，又都在申请插入意向锁，最终互相等待。</li>
+</ol>
+<p>可以把等待关系简化成这样：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">事务 A：持有间隙锁 ──等待──▶ 插入意向锁</span><br><span class="line">   ▲                              │</span><br><span class="line">   └───────────── 相互等待 ────────┘</span><br><span class="line">事务 B：持有间隙锁 ──等待──▶ 插入意向锁</span><br></pre></td></tr></table></figure>
+
+<p>循环等待形成后，InnoDB 必须选择一个事务作为牺牲者。数据库报出的是一次插入死锁，但它真正记录的，是两个事务在同一段索引区间上的冲突。</p>
+<h2 id="INSERT-IGNORE-到底忽略了什么？"><a href="#INSERT-IGNORE-到底忽略了什么？" class="headerlink" title="INSERT IGNORE 到底忽略了什么？"></a><code>INSERT IGNORE</code> 到底忽略了什么？</h2><p><code>INSERT IGNORE</code> 处理的是写入过程中出现的错误结果。例如，唯一键冲突时，它可以把报错转换成警告，让语句继续执行。</p>
+<p>但它不会跳过冲突检查，更不会跳过事务加锁。</p>
+<p>数据库仍然要判断：</p>
+<ul>
+<li>这条记录是否已经存在；</li>
+<li>唯一约束是否会被破坏；</li>
+<li>当前要写入的位置被哪些事务持有；</li>
+<li>为了避免并发写入破坏索引一致性，需要等待哪些锁。</li>
+</ul>
+<p>所以，唯一约束和 <code>INSERT IGNORE</code> 提供了数据层的去重底座；它们并没有答应替业务完成并发调度。多个重复请求仍可能同时进入写入路径，在同一段索引上留下锁，再由批量写入把冲突放大。</p>
+<p>一句话概括：<strong>唯一约束负责保证“最终不能写重”，但不负责保证“并发尝试能够和平通过”。</strong></p>
+<h2 id="为什么问题会在批量写入中暴露？"><a href="#为什么问题会在批量写入中暴露？" class="headerlink" title="为什么问题会在批量写入中暴露？"></a>为什么问题会在批量写入中暴露？</h2><p>单条写入也可能遇到锁冲突，批量写入则更容易把一次冲突变成循环等待。</p>
+<p>在这次案例中，两个事务都先处理到重复记录，并持有同一段索引尾部的间隙锁。事务继续处理下一条记录时，需要申请插入意向锁；这种意向锁与对方已经持有的间隙锁不兼容，于是双方都进入了“持有并等待”的状态。</p>
+<p>到这里，死锁的四个必要条件已经齐备：互斥、持有并等待、不可抢占和循环等待。</p>
+<p>在 InnoDB 中，索引末端的特殊记录 <code>supremum</code> 可以参与间隙锁。多个事务试图在索引尾部附近插入时，都可能与这段区间发生关系。此时，<code>IGNORE</code> 只决定重复冲突最后是否报错，并不能让已经取得的锁提前释放。</p>
+<p>因此，这次事故可以分成两层来看：</p>
+<ul>
+<li><strong>触发条件</strong>：上游重复投递，多个实例并发消费；</li>
+<li><strong>技术根因</strong>：重复请求没有被挡在写入路径之外，并发批量插入依赖 <code>INSERT IGNORE</code> 和唯一约束兜底，最终在索引间隙上形成循环等待。</li>
+</ul>
+<p>把根因简单归结为“上游重复发消息”并不完整。消息系统通常只能提供有限度的去重，业务写入端仍应假设同一条事件会到达多次、甚至同时到达。</p>
+<h2 id="可以怎样改进？"><a href="#可以怎样改进？" class="headerlink" title="可以怎样改进？"></a>可以怎样改进？</h2><p>下面不是针对某个存储结构的固定改法，而是处理这类问题时值得依次检查的方向。</p>
+<h3 id="1-把幂等控制前移"><a href="#1-把幂等控制前移" class="headerlink" title="1. 把幂等控制前移"></a>1. 把幂等控制前移</h3><p>如果同一条业务事件只需要生成一次结果，可以先为事件设置原子化的处理门槛：只有第一个成功取得处理权的消费者才能进入后续写入，其余消费者直接确认并忽略。</p>
+<p>这里需要避免一个常见误区：先查询“是否处理过”，再在另一条语句里写入。两个实例可能同时查到“没有”，最后仍一起进入冲突路径。判断与取得处理权应当是同一个原子操作。</p>
+<h3 id="2-缩小写入事务和锁的作用范围"><a href="#2-缩小写入事务和锁的作用范围" class="headerlink" title="2. 缩小写入事务和锁的作用范围"></a>2. 缩小写入事务和锁的作用范围</h3><p>批量写入减少了网络与语句次数，却可能扩大一个事务持有的锁范围。对于重复率高、并发集中、容易发生冲突的路径，可以评估是否改成更小的写入单元。</p>
+<p>这可能包括减少单次批量规模、把互不依赖的记录拆开处理，或者把“接收事件”和“创建计划”解耦。具体选择需要结合吞吐量和锁竞争测试，不能仅凭 SQL 看起来更短就作判断。</p>
+<h3 id="3-让串行化发生在正确的粒度"><a href="#3-让串行化发生在正确的粒度" class="headerlink" title="3. 让串行化发生在正确的粒度"></a>3. 让串行化发生在正确的粒度</h3><p>如果同一类事件天然会集中争用同一段索引，按实体拆分、排队或分区有时比让所有实例直接并发写库更稳定。但串行化范围过大又会成为新的瓶颈，因此目标应是隔离真正互相冲突的操作，而不是把所有写入都排成一队。</p>
+<h3 id="4-把死锁当作可恢复的并发异常"><a href="#4-把死锁当作可恢复的并发异常" class="headerlink" title="4. 把死锁当作可恢复的并发异常"></a>4. 把死锁当作可恢复的并发异常</h3><p>即便方案已经比较完善，只要使用数据库锁，就不能把出现死锁视为“绝不应该发生”。对明确可重试的异常，可以配合有上限的重试、退避和随机抖动；重试前也要确认业务操作本身可以安全重复。</p>
+<p>如果每次失败都立即同步重试，反而可能让竞争更集中。</p>
+<h3 id="5-用并发重复投递做验证"><a href="#5-用并发重复投递做验证" class="headerlink" title="5. 用并发重复投递做验证"></a>5. 用并发重复投递做验证</h3><p>普通的幂等测试往往只覆盖“顺序发送两次”。更有价值的测试是让同一条事件同时到达多个消费者，并重复执行足够多轮，观察：</p>
+<ul>
+<li>是否出现死锁或锁等待超时；</li>
+<li>重试后是否只有一份有效结果；</li>
+<li>重复请求是否在进入数据库前就被拦截；</li>
+<li>事务长度、批量大小和并发度变化时，锁冲突如何变化。</li>
+</ul>
+<p>上线后也应同时观察重复消息比例、死锁回滚次数、重试成功率和任务延迟。只看最终有没有重复数据，会漏掉为维持这一结果付出的并发成本。</p>
+<h2 id="写在最后"><a href="#写在最后" class="headerlink" title="写在最后"></a>写在最后</h2><p>这次复盘最重要的结论，不是“不要使用 <code>INSERT IGNORE</code>”。</p>
+<p>它仍然可以是幂等方案的一部分。真正需要改变的是对它的期待：<code>INSERT IGNORE</code> 可以处理已经发生的冲突，却不会消除冲突，也不会消除获取锁的过程。</p>
+<p><strong>幂等不是一条 SQL 的属性，而是整个处理链路的属性。</strong> 当业务能够限制并发入口、缩小锁范围，并为不可避免的并发异常设计恢复路径时，唯一约束才真正成为可靠的最后一道防线。</p>
+
+
+
+<div class="article-footer reveal fs14">
+    <section id="license">
+      <div class="header"><span>许可协议</span></div>
+      <div class="body"><p>本文采用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/4.0/">署名-非商业性使用-相同方式共享 4.0 国际</a> 许可协议，转载请注明出处。</p>
+</div>
+    </section>
+    </div>
+
+</article>
+
+<div class="related-wrap reveal" id="read-next"><section class="body"><div class="item" id="prev"></div><div class="item" id="next"><div class="note">较早文章</div><a href="/2026/11/21/SonarQube%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97-%E4%BB%8E%E6%9C%AC%E5%9C%B0%E6%89%AB%E6%8F%8F%E5%88%B0%E8%B4%A8%E9%87%8F%E9%97%A8%E7%A6%81/">SonarQube 使用指南：从本地扫描到质量门禁</a></div></section></div>
+
+
+
+
+
+
+
+
+      
+<footer class="page-footer reveal fs12"><hr><div class="text"><p>本站由 <a href="/">@anonymity</a> 使用 <a target="_blank" rel="noopener" href="https://github.com/xaoxuu/hexo-theme-stellar">Stellar</a> 主题创建。<br>本博客所有文章除特别声明外，均采用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a> 许可协议，转载请注明出处。</p>
+</div></footer>
+
+      <div class='float-panel mobile-only blur' style='display:none'>
+  <button type='button' class='sidebar-toggle mobile' onclick='sidebar.toggle()'>
+    <svg class="icon" style="width: 1em; height: 1em;vertical-align: middle;fill: currentColor;overflow: hidden;" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="15301"><path d="M566.407 808.3c26.9-0.1 49.3-20.8 51.6-47.6-1.9-27.7-23.9-49.7-51.6-51.6h-412.6c-28.2-1.4-52.6 19.5-55.5 47.6 2.3 26.8 24.6 47.5 51.6 47.6h416.5v4z m309.3-249.9c26.9-0.1 49.3-20.8 51.6-47.6-2.2-26.8-24.6-47.5-51.6-47.6h-721.9c-27.7-2.8-52.5 17.4-55.3 45.1-0.1 0.8-0.1 1.7-0.2 2.5 0.9 27.2 23.6 48.5 50.7 47.6H875.707z m-103.1-245.9c26.9-0.1 49.3-20.8 51.6-47.6-0.4-28.3-23.2-51.1-51.5-51.6h-618.9c-29.5-1.1-54.3 21.9-55.5 51.4v0.2c1.4 27.8 25.2 49.2 53 47.8 0.8 0 1.7-0.1 2.5-0.2h618.8z" p-id="15302"></path><path d="M566.407 808.3c26.9-0.1 49.3-20.8 51.6-47.6-1.9-27.7-23.9-49.7-51.6-51.6h-412.6c-28.2-1.4-52.6 19.5-55.5 47.6 1.9 27.7 23.9 49.7 51.6 51.6h416.5z m309.3-249.9c26.9-0.1 49.3-20.8 51.6-47.6-2.2-26.8-24.6-47.5-51.6-47.6h-721.9c-27.7-2.8-52.5 17.4-55.3 45.1-0.1 0.8-0.1 1.7-0.2 2.5 0.9 27.2 23.6 48.5 50.7 47.6H875.707z m-103.1-245.9c26.9-0.1 49.3-20.8 51.6-47.6-0.4-28.3-23.2-51.1-51.5-51.6h-618.9c-29.5-1.1-54.3 21.9-55.5 51.4v0.2c1.4 27.8 25.2 49.2 53 47.8 0.8 0 1.7-0.1 2.5-0.2h618.8z" p-id="15303"></path></svg>
+  </button>
+</div>
+
+    </div>
+  </div>
+  <div class='scripts'>
+    <script type="text/javascript">
+  const stellar = {
+    // 懒加载 css https://github.com/filamentgroup/loadCSS
+    loadCSS: (href, before, media, attributes) => {
+      var doc = window.document;
+      var ss = doc.createElement("link");
+      var ref;
+      if (before) {
+        ref = before;
+      } else {
+        var refs = (doc.body || doc.getElementsByTagName("head")[0]).childNodes;
+        ref = refs[refs.length - 1];
+      }
+      var sheets = doc.styleSheets;
+      if (attributes) {
+        for (var attributeName in attributes) {
+          if (attributes.hasOwnProperty(attributeName)) {
+            ss.setAttribute(attributeName, attributes[attributeName]);
+          }
+        }
+      }
+      ss.rel = "stylesheet";
+      ss.href = href;
+      ss.media = "only x";
+      function ready(cb) {
+        if (doc.body) {
+          return cb();
+        }
+        setTimeout(function () {
+          ready(cb);
+        });
+      }
+      ready(function () {
+        ref.parentNode.insertBefore(ss, before ? ref : ref.nextSibling);
+      });
+      var onloadcssdefined = function (cb) {
+        var resolvedHref = ss.href;
+        var i = sheets.length;
+        while (i--) {
+          if (sheets[i].href === resolvedHref) {
+            return cb();
+          }
+        }
+        setTimeout(function () {
+          onloadcssdefined(cb);
+        });
+      };
+      function loadCB() {
+        if (ss.addEventListener) {
+          ss.removeEventListener("load", loadCB);
+        }
+        ss.media = media || "all";
+      }
+      if (ss.addEventListener) {
+        ss.addEventListener("load", loadCB);
+      }
+      ss.onloadcssdefined = onloadcssdefined;
+      onloadcssdefined(loadCB);
+      return ss;
+    },
+
+    // 从 butterfly 和 volantis 获得灵感
+    loadScript: (src, opt) => new Promise((resolve, reject) => {
+      var script = document.createElement('script');
+      if (src.startsWith('/')){
+        src = stellar.config.root + src.substring(1);
+      }
+      script.src = src;
+      if (opt) {
+        for (let key of Object.keys(opt)) {
+          script[key] = opt[key]
+        }
+      } else {
+        // 默认异步，如果需要同步，第二个参数传入 {} 即可
+        script.async = true
+      }
+      script.onerror = reject
+      script.onload = script.onreadystatechange = function() {
+        const loadState = this.readyState
+        if (loadState && loadState !== 'loaded' && loadState !== 'complete') return
+        script.onload = script.onreadystatechange = null
+        resolve()
+      }
+      document.head.appendChild(script)
+    }),
+
+    // https://github.com/jerryc127/hexo-theme-butterfly
+    jQuery: (fn) => {
+      if (typeof jQuery === 'undefined') {
+        stellar.loadScript(stellar.plugins.jQuery).then(fn)
+      } else {
+        fn()
+      }
+    }
+  };
+  stellar.version = '1.21.0';
+  stellar.github = 'https://github.com/xaoxuu/hexo-theme-stellar/tree/1.21.0';
+  stellar.config = {
+    date_suffix: {
+      just: '刚刚',
+      min: '分钟前',
+      hour: '小时前',
+      day: '天前',
+      month: '个月前',
+    },
+    root : '/',
+  };
+
+  // required plugins (only load if needs)
+  stellar.plugins = {
+    jQuery: 'https://gcore.jsdelivr.net/npm/jquery@3.6.2/dist/jquery.min.js'
+  };
+
+  if ('local_search') {
+    stellar.search = {};
+    stellar.search.service = 'local_search';
+    if (stellar.search.service == 'local_search') {
+      let service_obj = Object.assign({}, {"field":"all","path":"/search.json","content":true,"sort":"-date"});
+      stellar.search[stellar.search.service] = service_obj;
+    }
+  }
+
+  // stellar js
+  stellar.plugins.stellar = Object.assign({"sites":"/js/plugins/sites.js","friends":"/js/plugins/friends.js","ghinfo":"/js/plugins/ghinfo.js","timeline":"/js/plugins/timeline.js","linkcard":"/js/plugins/linkcard.js","fcircle":"/js/plugins/fcircle.js","weibo":"/js/plugins/weibo.js","memos":"/js/plugins/memos.js"});
+
+  stellar.plugins.marked = Object.assign("https://cdn.bootcdn.net/ajax/libs/marked/4.0.18/marked.min.js");
+  // optional plugins
+  if ('true' == 'true') {
+    stellar.plugins.lazyload = Object.assign({"enable":true,"js":"https://gcore.jsdelivr.net/npm/vanilla-lazyload@17.8.3/dist/lazyload.min.js","transition":"blur"});
+  }
+  if ('true' == 'true') {
+    stellar.plugins.swiper = Object.assign({"enable":true,"css":"https://unpkg.com/swiper@10.3/swiper-bundle.min.css","js":"https://unpkg.com/swiper@10.3/swiper-bundle.min.js"});
+  }
+  if ('' == 'true') {
+    stellar.plugins.scrollreveal = Object.assign({"enable":null,"js":"https://gcore.jsdelivr.net/npm/scrollreveal@4.0.9/dist/scrollreveal.min.js","distance":"8px","duration":500,"interval":100,"scale":1});
+  }
+  if ('true' == 'true') {
+    stellar.plugins.preload = Object.assign({"enable":true,"service":"flying_pages","instant_page":"https://gcore.jsdelivr.net/gh/volantis-x/cdn-volantis@4.1.2/js/instant_page.js","flying_pages":"https://gcore.jsdelivr.net/gh/gijo-varghese/flying-pages@2.1.2/flying-pages.min.js"});
+  }
+  if ('true' == 'true') {
+    stellar.plugins.fancybox = Object.assign({"enable":true,"js":"https://gcore.jsdelivr.net/npm/@fancyapps/ui@4.0/dist/fancybox.umd.js","css":"https://gcore.jsdelivr.net/npm/@fancyapps/ui@4.0/dist/fancybox.css","selector":".swiper-slide img, .gallery img"});
+  }
+  if ('false' == 'true') {
+    stellar.plugins.heti = Object.assign({"enable":false,"css":"https://unpkg.com/heti@0.9.2/umd/heti.min.css","js":"https://unpkg.com/heti@0.9.2/umd/heti-addon.min.js"});
+  }
+  if ('true' == 'true') {
+    stellar.plugins.copycode = Object.assign({"enable":true,"js":"/js/plugins/copycode.js","default_text":"Copy","success_text":"Copied"});
+  }
+</script>
+
+<!-- required -->
+
+  
+<script src="/js/main.js" async></script>
+
+
+
+<!-- optional -->
+
+
+
+<!-- inject -->
+
+
+  </div>
+</body>
+</html>
